@@ -3,7 +3,7 @@ name = "xmip-core-transport-profinet"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-transport-profinet"
+repository = "https://github.com/xmip-io/xmip-core-transport-profinet"
 description = "PROFINET transport: IEC 61158 real-time class 1 over raw Ethernet — DCP identify and set, cyclic frames with a FrameID and the APDU status trailer; a Stream rides in the IO data across as many cycles as it takes. A xmip-core-transport technology."
 publish.workspace = true
 
