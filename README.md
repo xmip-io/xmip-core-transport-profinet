@@ -1,8 +1,12 @@
 # xmip-core-transport-profinet
 
-PROFINET transport: IEC 61158 real-time class 1 over raw Ethernet — DCP identify and set, cyclic frames with a FrameID and the APDU status trailer; a Stream rides in the IO data across as many cycles as it takes. A technology of [xmip-core-transport](https://github.com/xmip-io/xmip-core-transport).
+PROFINET transport: IEC 61158 real-time class 1 over raw Ethernet, `EtherType` `0x8892`, below IP. One Stream is a run of cyclic frames: a chunk in each cycle's input and output (IO) data, the cycle counter stepping, the last cycle flagged, as many cycles as it takes, each frame with its `FrameID` and the APDU (application protocol data unit) status trailer. A Receive Location is the controller and takes the run a device cycles to it; a Send Location cycles a Stream out to one IO device. The Discovery and Configuration Protocol's (DCP) identify and set, which find and name the devices, are here too (`dcp`). A technology of [xmip-core-transport](https://github.com/xmip-io/xmip-core-transport).
 
-A send target is read by `net::Target` in [xmip-core-library-net](https://github.com/xmip-io/xmip-core-library-net), the one reading of a URI every technology calls: scheme, authority, path and decoded query. Until 2026-09-28 it was read through the transport capability's `socket::target`, which split it on its first slash and left the query in the path.
+## The link and the target
+
+A Location's address names the Ethernet interface the cycles go on, which the ethernet technology opens; this crate rides that technology's `Link` and `Frame` and has no wire of its own. The kernel's raw socket is Linux's alone, so `xmip-service` links this transport on Linux alone (`kernel_transports`). `Device` is an IO device on an in-process link that answers DCP and mirrors the outputs it is sent back as its inputs, for tests and the loopback.
+
+A send target may name another device, `profinet://eth0/02:00:00:00:00:02`, read by `net::Target` in [xmip-core-library-net](https://github.com/xmip-io/xmip-core-library-net). The origin URI names the link, the device and the `FrameID`: `profinet://<link>/<device mac>?frame=0x8000`.
 
 ## Acknowledgement
 
@@ -11,9 +15,22 @@ sent again every cycle and acknowledged by nobody, so a run of cycles is off
 the wire as it is read and nobody is left to tell how the receive cycle ended.
 Each Stream arrives whole, its cycles assembled.
 
+## Security
+
+- **The wire.** The host's, both ways: the Ethernet segment the machine is wired to.
+- **What it presents.** Nothing. A Location naming a secret is refused as its node starts.
+- **Not spoken yet.** PROFINET's Security Classes (open problem 278).
+
 ## The declaration
 
-What a Location of this technology is configured with is two `const`s in its `declaration` module, `src/declaration.rs`, beside the code, which `Configured` reads (ADR-0064, amendment 2026-11-26): `declaration::SETTINGS`, `controller`, `device`, `frame_id` and `timeout`, and `SCHEMES`, `profinet`. The first and last real-time class 1 `FrameID`, which `frame_id` is held between, and the wait `timeout` defaults to, `RT_CLASS_1_FIRST`, `RT_CLASS_1_LAST` and `DEFAULT_TIMEOUT`, are there too, and the code reads them from there, where they were `cyclic`'s and the crate root's until then. It is the same on every operating system, those without the kernel's raw socket included. Built with its `declaration` feature alone (`--no-default-features --features declaration`), the crate is those and nothing more: its code and every crate the code is built on — the ethernet technology it rides on among them — are behind the default feature. So the library the surfaces load carries it without the code, through the gathering crate xmip-core-declaration (open problem 48), and the language server and the desktop suggest and check a PROFINET Location's settings though no node in their process loaded the technology. `test/Declaration.Test.ps1` in the estate holds that the declaration builds nothing the transport capability does not.
+`src/declaration.rs` declares the settings and the scheme `profinet`, which `Configured` reads; the crate builds with its `declaration` feature alone, as the capability's guide says: [The declaration](https://github.com/xmip-io/xmip-core-transport/blob/main/doc/adding-a-transport.md#the-declaration). The first and last real-time class 1 `FrameID`, which `frame_id` is held between, and the wait `timeout` defaults to are declared there too, `RT_CLASS_1_FIRST`, `RT_CLASS_1_LAST` and `DEFAULT_TIMEOUT`, and the code reads them from there. The declaration is the same on every operating system, those without the kernel's raw socket among them.
+
+| setting | side | default | what it sets |
+| --- | --- | --- | --- |
+| `controller` | both | required | this controller's MAC (media access control) address |
+| `device` | send | required | the IO device's MAC address where the target names none |
+| `frame_id` | both | `0x8000` | the real-time class 1 `FrameID`, `0x8000` to `0xbbff` |
+| `timeout` | receive | 1 s | how long a receive waits on a device that stops cycling |
 
 ## Verification
 
