@@ -52,7 +52,7 @@ impl Device {
         let blocks = match request.service {
             Service::Identify | Service::Get => {
                 let mut data = vec![0, 0];
-                data.extend_from_slice(self.name().as_bytes());
+                data.extend_from_slice(self.name.locked().as_bytes());
                 vec![Block {
                     option: dcp::OPTION_DEVICE,
                     suboption: dcp::SUBOPTION_NAME,

@@ -33,8 +33,9 @@ impl Configured for ProfinetTransport {
             mac("device")?,
         );
         if let Some(frame_id) = settings.optional_integer("frame_id") {
-            let frame_id = u16::try_from(frame_id)
-                .map_err(|_| protocol_error("a FrameID is at most 0xffff"))?;
+            let frame_id = u16::try_from(frame_id).map_err(|wide| {
+                protocol_error(format!("FrameID {frame_id} is not sixteen bits: {wide}"))
+            })?;
             transport = transport.under(frame_id);
         }
         Ok(transport)
