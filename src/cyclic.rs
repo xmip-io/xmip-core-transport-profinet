@@ -189,10 +189,6 @@ pub fn assemble(cycles: impl IntoIterator<Item = Cyclic>) -> Result<Vec<u8>> {
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::indexing_slicing,
-    reason = "a test reads and breaks the frames it built at known places"
-)]
 mod tests {
     use super::*;
 

@@ -1,7 +1,10 @@
 #![forbid(unsafe_code)]
 // A wire parser: what the wire says is counted and indexed checked
 // (learn-rust-design.md rule 13).
-#![warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+#![cfg_attr(
+    not(test),
+    warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)
+)]
 
 //! Streams that ride PROFINET's cyclic IO data. One Stream is a run of
 //! real-time class 1 frames: a chunk in each cycle's IO data, the cycle

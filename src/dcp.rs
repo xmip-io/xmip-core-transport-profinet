@@ -238,10 +238,6 @@ fn sixteen_bits(length: usize) -> Result<u16> {
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::indexing_slicing,
-    reason = "a test reads the frames it built at known places"
-)]
 mod tests {
     use super::*;
 
