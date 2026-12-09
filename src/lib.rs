@@ -93,6 +93,21 @@ pub struct ProfinetTransport {
     xid: Arc<AtomicU32>,
 }
 
+/// The link by its name, which is all a link says of itself.
+#[cfg(feature = "default")]
+impl std::fmt::Debug for ProfinetTransport {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ProfinetTransport")
+            .field("link", &self.link.name())
+            .field("controller", &self.controller)
+            .field("device", &self.device)
+            .field("frame_id", &self.frame_id)
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
+}
+
 #[cfg(feature = "default")]
 impl ProfinetTransport {
     /// A controller at `controller` on `link`, cycling with `device` under
@@ -138,7 +153,7 @@ impl ProfinetTransport {
             MULTICAST,
             self.controller,
             ETHERTYPE,
-            &request.encode(),
+            &request.encode()?,
         )?)?;
         let mut found = Vec::new();
         while let Some(frame) = self.link.receive(self.timeout)? {
@@ -162,18 +177,16 @@ impl ProfinetTransport {
             device,
             self.controller,
             ETHERTYPE,
-            &request.encode(),
+            &request.encode()?,
         )?)?;
         let deadline = Instant::now() + self.timeout;
         loop {
-            if let Some(frame) = self.link.receive(self.timeout)? {
-                if let Ok(Some(answer)) = Dcp::decode(&frame.payload)
-                    && answer.response
-                    && answer.xid == request.xid
-                {
-                    return Ok(());
-                }
-                continue;
+            if let Some(frame) = self.link.receive(self.timeout)?
+                && let Ok(Some(answer)) = Dcp::decode(&frame.payload)
+                && answer.response
+                && answer.xid == request.xid
+            {
+                return Ok(());
             }
             if Instant::now() >= deadline {
                 return Err(protocol_error("the device did not answer the set"));
@@ -187,16 +200,21 @@ impl ProfinetTransport {
     /// # Errors
     /// Where the link refused a frame.
     fn cycle_out(&self, device: Mac, bytes: &[u8]) -> Result<()> {
-        let run = cyclic::cycles(self.frame_id, bytes, self.cycle.load(Ordering::Relaxed));
-        let count = u16::try_from(run.len()).unwrap_or(u16::MAX);
-        self.cycle
-            .fetch_add(CYCLE_STEP.wrapping_mul(count), Ordering::Relaxed);
+        let first = self.cycle.load(Ordering::Relaxed);
+        let run = cyclic::cycles(self.frame_id, bytes, first);
+        // The next run counts on one step past this one's last cycle,
+        // however long it was, modulo the counter's sixteen bits.
+        let last = run.last().map_or(first, |cycle| cycle.cycle_counter);
+        self.cycle.fetch_add(
+            last.wrapping_sub(first).wrapping_add(CYCLE_STEP),
+            Ordering::Relaxed,
+        );
         for cycle in run {
             self.link.transmit(&Frame::new(
                 device,
                 self.controller,
                 ETHERTYPE,
-                &cycle.encode(),
+                &cycle.encode()?,
             )?)?;
         }
         Ok(())
@@ -277,10 +295,8 @@ impl Transport for ProfinetTransport {
     /// overriding the transport's.
     fn send_from(&self, target: &str, outgoing: transport::Outgoing<'_>) -> Result<()> {
         let bytes: &[u8] = &outgoing.gather()?;
-        let device = match Target::under(Self::SCHEMES, target)
-            .map(|named| (named.authority(), named.path()))
-        {
-            Some((_, mac)) if !mac.is_empty() => mac.parse()?,
+        let device = match Target::under(Self::SCHEMES, target).map(|named| named.path()) {
+            Some(mac) if !mac.is_empty() => mac.parse()?,
             _ => self.device,
         };
         self.cycle_out(device, bytes)
@@ -295,7 +311,7 @@ impl ProfinetTransport {
     pub fn loopback() -> Self {
         let device = Mac([0x02, 0, 0, 0, 0, 2]);
         Self::new(
-            Arc::new(Device::new(device, "loopback")),
+            Arc::new(Device::new(device, "loopback".to_owned())),
             Mac([0x02, 0, 0, 0, 0, 1]),
             device,
         )
@@ -372,7 +388,7 @@ mod tests {
 
     #[test]
     fn dcp_finds_the_device_and_names_it() {
-        let device = Arc::new(Device::new(Mac([2, 0, 0, 0, 0, 9]), "unnamed"));
+        let device = Arc::new(Device::new(Mac([2, 0, 0, 0, 0, 9]), "unnamed".to_owned()));
         let controller = ProfinetTransport::new(
             Arc::clone(&device) as Arc<dyn Link>,
             Mac([2, 0, 0, 0, 0, 1]),
@@ -397,7 +413,7 @@ mod tests {
 
     #[test]
     fn a_target_names_the_device_and_a_broken_run_is_refused() {
-        let device = Arc::new(Device::new(Mac([2, 0, 0, 0, 0, 2]), "d"));
+        let device = Arc::new(Device::new(Mac([2, 0, 0, 0, 0, 2]), "d".to_owned()));
         let controller = ProfinetTransport::new(
             Arc::clone(&device) as Arc<dyn Link>,
             Mac([2, 0, 0, 0, 0, 1]),
@@ -430,7 +446,7 @@ mod tests {
                         Mac([2, 0, 0, 0, 0, 2]),
                         Mac([2, 0, 0, 0, 0, 1]),
                         ETHERTYPE,
-                        &cycle.encode(),
+                        &cycle.encode().expect("encode"),
                     )
                     .expect("f"),
                 )

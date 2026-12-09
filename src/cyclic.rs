@@ -8,6 +8,9 @@
 //! flag on the last — so a Stream rides across as many cycles as it takes
 //! and the far end knows where it ends.
 
+use codec::cursor::Cursor;
+use codec::writer::ByteWriter;
+use net::ceiling;
 use transport::error::{Result, protocol_error};
 
 use crate::declaration::{RT_CLASS_1_FIRST, RT_CLASS_1_LAST};
@@ -37,17 +40,20 @@ pub struct Cyclic {
 }
 
 impl Cyclic {
-    /// The frame's payload: `FrameID`, IO data, APDU status.
-    #[must_use]
-    pub fn encode(&self) -> Vec<u8> {
+    /// The frame's payload: `FrameID`, IO data padded to one cycle's, APDU
+    /// status.
+    ///
+    /// # Errors
+    /// IO data longer than one cycle carries.
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        ceiling::within(self.io_data.len(), IO_DATA, "one cycle's IO data carries")?;
         let mut out = Vec::with_capacity(2 + IO_DATA + 4);
-        out.extend_from_slice(&self.frame_id.to_be_bytes());
-        out.extend_from_slice(&self.io_data);
+        out.u16_be(self.frame_id).bytes(&self.io_data);
         out.resize(2 + IO_DATA, 0);
-        out.extend_from_slice(&self.cycle_counter.to_be_bytes());
-        out.push(self.data_status);
-        out.push(self.transfer_status);
-        out
+        out.u16_be(self.cycle_counter)
+            .byte(self.data_status)
+            .byte(self.transfer_status);
+        Ok(out)
     }
 
     /// The cyclic frame `payload` carries.
@@ -81,21 +87,44 @@ impl Cyclic {
     /// is the last.
     ///
     /// # Errors
-    /// A prologue naming more than the IO data holds.
+    /// IO data shorter than its prologue, or a prologue naming more than the
+    /// IO data holds.
     pub fn chunk(&self) -> Result<(&[u8], bool)> {
-        let length = usize::from(u16::from_be_bytes([self.io_data[0], self.io_data[1]]));
-        let last = self.io_data[2] & 0x01 != 0;
-        let chunk = self
-            .io_data
-            .get(PROLOGUE..PROLOGUE + length)
-            .ok_or_else(|| protocol_error("a chunk longer than the IO data"))?;
+        let mut io_data = Cursor::new(&self.io_data);
+        let length = usize::from(io_data.u16_be()?);
+        let last = io_data.byte()? & 0x01 != 0;
+        io_data.skip(1)?;
+        let chunk = io_data
+            .take(length)
+            .map_err(|_| protocol_error("a chunk longer than the IO data"))?;
         Ok((chunk, last))
+    }
+
+    /// The cycle carrying `chunk` of a Stream at `cycle_counter`, flagged
+    /// when it is the `last`.
+    fn carrying(frame_id: u16, chunk: &[u8], last: bool, cycle_counter: u16) -> Self {
+        let length = u16::try_from(chunk.len())
+            .expect("a chunk should be at most CHUNK bytes, as cycles cuts it");
+        let mut io_data = Vec::with_capacity(IO_DATA);
+        io_data
+            .u16_be(length)
+            .byte(u8::from(last))
+            .byte(0)
+            .bytes(chunk);
+        io_data.resize(IO_DATA, 0);
+        Self {
+            frame_id,
+            io_data,
+            cycle_counter,
+            data_status: DATA_STATUS_GOOD,
+            transfer_status: 0,
+        }
     }
 }
 
 /// `payload` as the cycles that carry it under `frame_id`, counting from
-/// `first_counter`: at least one, so an empty Stream is one empty cycle
-/// with the last flag set.
+/// `first_counter` a step a cycle, modulo the counter's sixteen bits: at
+/// least one, so an empty Stream is one empty cycle with the last flag set.
 #[must_use]
 pub fn cycles(frame_id: u16, payload: &[u8], first_counter: u16) -> Vec<Cyclic> {
     let chunks: Vec<&[u8]> = if payload.is_empty() {
@@ -104,24 +133,14 @@ pub fn cycles(frame_id: u16, payload: &[u8], first_counter: u16) -> Vec<Cyclic> 
         payload.chunks(CHUNK).collect()
     };
     let total = chunks.len();
+    let mut counter = first_counter;
     chunks
         .into_iter()
         .enumerate()
         .map(|(n, chunk)| {
-            let mut io_data = Vec::with_capacity(IO_DATA);
-            io_data.extend_from_slice(&u16::try_from(chunk.len()).unwrap_or(0).to_be_bytes());
-            io_data.push(u8::from(n + 1 == total));
-            io_data.push(0);
-            io_data.extend_from_slice(chunk);
-            io_data.resize(IO_DATA, 0);
-            Cyclic {
-                frame_id,
-                io_data,
-                cycle_counter: first_counter
-                    .wrapping_add(CYCLE_STEP.wrapping_mul(u16::try_from(n).unwrap_or(0))),
-                data_status: DATA_STATUS_GOOD,
-                transfer_status: 0,
-            }
+            let cycle = Cyclic::carrying(frame_id, chunk, n + 1 == total, counter);
+            counter = counter.wrapping_add(CYCLE_STEP);
+            cycle
         })
         .collect()
 }
@@ -169,7 +188,7 @@ mod tests {
         assert_eq!(run[2].cycle_counter, 128);
         assert_eq!(run[2].chunk().expect("chunk"), (&payload[72..], true));
         assert!(!run[0].chunk().expect("chunk").1);
-        let wire = run[0].encode();
+        let wire = run[0].encode().expect("encode");
         assert_eq!(wire.len(), 46);
         assert_eq!(&wire[..2], &[0x80, 0x00]);
         assert_eq!(&wire[42..], &[0, 64, DATA_STATUS_GOOD, 0]);
@@ -195,12 +214,26 @@ mod tests {
         let mut lying = cycles(0x8000, &[1], 0);
         lying[0].io_data[1] = 200;
         assert!(assemble(lying).is_err(), "a chunk longer than the IO data");
+        let mut cut = cycles(0x8000, &[1], 0);
+        cut[0].io_data.truncate(3);
+        assert!(assemble(cut).is_err(), "IO data shorter than its prologue");
+        let mut over = cycles(0x8000, &[1], 0);
+        over[0].io_data.push(0);
+        assert!(over[0].encode().is_err(), "more than one cycle carries");
+    }
+
+    #[test]
+    fn a_run_longer_than_the_counter_counts_steps_on_through_its_wrap() {
+        let payload = vec![7u8; CHUNK * 65_538];
+        let run = cycles(0x8000, &payload, 0);
+        assert_eq!(run[65_537].cycle_counter, CYCLE_STEP);
+        assert_eq!(assemble(run).expect("past the wrap"), payload);
     }
 
     #[test]
     fn what_is_not_a_class_1_cycle_is_refused() {
         assert!(Cyclic::decode(&[0x80, 0x00, 1]).is_err(), "short");
-        let mut wire = cycles(0x8000, &[], 0)[0].encode();
+        let mut wire = cycles(0x8000, &[], 0)[0].encode().expect("encode");
         wire[0] = 0xc0;
         assert!(Cyclic::decode(&wire).is_err(), "class 3");
         wire[0] = 0xfe;

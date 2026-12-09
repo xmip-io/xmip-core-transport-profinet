@@ -14,6 +14,7 @@ use crate::dcp::{self, Block, Dcp, ETHERTYPE, Service};
 /// An IO device on an in-process link: it answers DCP with its name, takes
 /// a name it is set, and mirrors every cycle of outputs it is sent back to
 /// the controller as its inputs.
+#[derive(Debug)]
 pub struct Device {
     mac: Mac,
     name: Mutex<String>,
@@ -21,11 +22,13 @@ pub struct Device {
 }
 
 impl Device {
+    /// A device at `mac` whose name of station is `name` until it is set
+    /// another.
     #[must_use]
-    pub fn new(mac: Mac, name: &str) -> Self {
+    pub fn new(mac: Mac, name: String) -> Self {
         Self {
             mac,
-            name: Mutex::new(name.to_string()),
+            name: Mutex::new(name),
             to_controller: Mutex::new(VecDeque::new()),
         }
     }
@@ -63,7 +66,7 @@ impl Device {
                 Vec::new()
             }
         };
-        self.answer(frame.source, &request.answered_with(blocks).encode())
+        self.answer(frame.source, &request.answered_with(blocks).encode()?)
     }
 }
 

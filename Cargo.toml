@@ -15,8 +15,12 @@ path = "src/lib.rs"
 # (repository-model.md). Its declaration takes the capability's `timeout`
 # (`transport::configured::timeout`).
 transport = { workspace = true }
-# A target read as a URI writes it (`net::Target`).
+# A target read as a URI writes it (`net::Target`), and the one refusal of
+# a size over a ceiling (`net::ceiling`).
 net = { workspace = true, optional = true }
+# The byte cursor DCP and the cyclic frame are read with, and the writer
+# they are written with (`codec::cursor`, `codec::writer`).
+codec = { workspace = true, optional = true }
 # The settings this technology declares (xcore::settings), read through
 # transport::Configured (ADR-0064, amendment 2026-09-26).
 xcore = { workspace = true }
@@ -28,7 +32,7 @@ ethernet = { workspace = true, optional = true }
 [features]
 # The code and its declaration: the transport guide's "The declaration",
 # module/core/capability/transport/doc/adding-a-transport.md.
-default = ["declaration", "dep:net", "dep:ethernet"]
+default = ["declaration", "dep:net", "dep:codec", "dep:ethernet"]
 # The declaration alone, with the real-time class 1 `FrameID`s and the wait
 # a Location takes unless it says.
 declaration = []
