@@ -45,33 +45,32 @@ impl Configured for ProfinetTransport {
 mod tests {
     use super::*;
     use std::time::Duration;
-    use xcore::settings::Given;
+    use xcore::settings::{Given, given};
 
     #[test]
     fn profinet_declares_its_settings_and_reads_through_them() {
-        assert_eq!(ProfinetTransport::SETTINGS.problems(), Vec::<String>::new());
-        let text = |name: &str, value: &str| (name.to_string(), Given::Text(value.to_string()));
-        let given = [
-            text("controller", "02:00:00:00:00:01"),
-            text("device", "02:00:00:00:00:02"),
+        ProfinetTransport::SETTINGS.assert_sound();
+        let sending = [
+            given("controller", "02:00:00:00:00:01"),
+            given("device", "02:00:00:00:00:02"),
             ("frame_id".to_string(), Given::Integer(0x8001)),
         ];
-        let built = ProfinetTransport::open("loopback", Applies::Send, &given).expect("built");
+        let built = ProfinetTransport::open("loopback", Applies::Send, &sending).expect("built");
         assert_eq!(built.controller, Mac([2, 0, 0, 0, 0, 1]));
         assert_eq!(built.device, Mac([2, 0, 0, 0, 0, 2]));
         assert_eq!(built.frame_id, 0x8001);
-        let received = ProfinetTransport::open("loopback", Applies::Receive, &given[..1]);
+        let received = ProfinetTransport::open("loopback", Applies::Receive, &sending[..1]);
         assert_eq!(
             received.expect("built").timeout,
             declaration::DEFAULT_TIMEOUT
         );
         let late = [
-            text("controller", "02:00:00:00:00:01"),
-            text("timeout", "5s"),
+            given("controller", "02:00:00:00:00:01"),
+            given("timeout", "5s"),
         ];
         let built = ProfinetTransport::open("loopback", Applies::Receive, &late).expect("built");
         assert_eq!(built.timeout, Duration::from_secs(5));
-        let Err(refused) = ProfinetTransport::open("loopback", Applies::Send, &given[..1]) else {
+        let Err(refused) = ProfinetTransport::open("loopback", Applies::Send, &sending[..1]) else {
             panic!("device is required");
         };
         assert!(
