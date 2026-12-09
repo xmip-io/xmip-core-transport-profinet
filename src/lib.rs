@@ -48,7 +48,7 @@ use std::sync::Arc;
 #[cfg(feature = "default")]
 use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 #[cfg(feature = "default")]
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[cfg(feature = "default")]
 pub use cyclic::Cyclic;
@@ -131,7 +131,7 @@ impl ProfinetTransport {
     }
 
     /// Who is on the wire: every device that answers an identify, with
-    /// its name of station, until the link is quiet.
+    /// its name of station, until the link is quiet or the wait is over.
     ///
     /// # Errors
     /// Where the link could not be written or read.
@@ -144,14 +144,20 @@ impl ProfinetTransport {
             &request.encode()?,
         )?)?;
         let mut found = Vec::new();
-        while let Some(frame) = self.link.receive(self.timeout)? {
+        // A quiet link and the deadline both end the gathering; a busy one
+        // no longer holds it open.
+        self.link.awaiting(self.timeout, |frame| {
+            let Some(frame) = frame else {
+                return Ok(Some(()));
+            };
             if let Ok(Some(answer)) = Dcp::decode(&frame.payload)
                 && answer.response
                 && answer.xid == request.xid
             {
                 found.push((frame.source, answer.name().unwrap_or_default()));
             }
-        }
+            Ok(None)
+        })?;
         Ok(found)
     }
 
@@ -167,20 +173,15 @@ impl ProfinetTransport {
             ETHERTYPE,
             &request.encode()?,
         )?)?;
-        // A wait too long for the clock to say never ends.
-        let deadline = Instant::now().checked_add(self.timeout);
-        loop {
-            if let Some(frame) = self.link.receive(self.timeout)?
-                && let Ok(Some(answer)) = Dcp::decode(&frame.payload)
-                && answer.response
-                && answer.xid == request.xid
-            {
-                return Ok(());
-            }
-            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                return Err(protocol_error("the device did not answer the set"));
-            }
-            std::thread::yield_now();
+        let answered = self.link.awaiting(self.timeout, |frame| {
+            // A frame that is not a DCP answer to this request is not ours.
+            Ok(frame
+                .and_then(|frame| Dcp::decode(&frame.payload).ok().flatten())
+                .filter(|answer| answer.response && answer.xid == request.xid))
+        })?;
+        match answered {
+            Some(_) => Ok(()),
+            None => Err(protocol_error("the device did not answer the set")),
         }
     }
 
@@ -218,28 +219,27 @@ impl ProfinetTransport {
     /// not be read.
     fn cycle_in(&self) -> Result<Option<Arrived>> {
         let mut run = Vec::new();
-        // A wait too long for the clock to say never ends.
-        let deadline = Instant::now().checked_add(self.timeout);
-        let from = loop {
-            match self.link.receive(self.timeout)? {
-                Some(frame)
-                    if frame.ethertype == ETHERTYPE
-                        && frame.destination == self.controller
-                        && let Ok(cycle) = Cyclic::decode(&frame.payload) =>
-                {
-                    let last = cycle.chunk()?.1;
-                    run.push(cycle);
-                    if last {
-                        break frame.source;
-                    }
-                }
-                Some(_) => {}
-                None if run.is_empty() => return Ok(None),
-                None if deadline.is_some_and(|deadline| Instant::now() >= deadline) => {
-                    return Err(protocol_error("the cycles stopped before the last"));
-                }
-                None => std::thread::yield_now(),
+        // `Some(from)` is the run's last cycle and the device it came from,
+        // `Some(None)` a quiet link before any cycle came.
+        let heard = self.link.awaiting(self.timeout, |frame| match frame {
+            Some(frame)
+                if frame.ethertype == ETHERTYPE
+                    && frame.destination == self.controller
+                    && let Ok(cycle) = Cyclic::decode(&frame.payload) =>
+            {
+                let last = cycle.chunk()?.1;
+                run.push(cycle);
+                Ok(last.then_some(Some(frame.source)))
             }
+            None if run.is_empty() => Ok(Some(None)),
+            Some(_) | None => Ok(None),
+        })?;
+        let from = match heard {
+            Some(Some(from)) => from,
+            // Nothing for this controller, on a quiet link or a busy one.
+            Some(None) => return Ok(None),
+            None if run.is_empty() => return Ok(None),
+            None => return Err(protocol_error("the cycles stopped before the last")),
         };
         let origin = self.origin(from);
         Ok(Some(
@@ -402,6 +402,34 @@ mod tests {
             .expect_err("another device");
         assert!(error.message.contains("did not answer"), "{error}");
         assert!(controller.receive().expect("quiet").is_empty());
+    }
+
+    /// `work` on a thread, the test failing rather than hanging when it
+    /// has not ended within five seconds.
+    fn ends<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+        let (done, ended) = std::sync::mpsc::channel();
+        // A test that stopped waiting dropped the receiver: nobody is left
+        // to tell.
+        std::thread::spawn(move || drop(done.send(work())));
+        ended
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the wait ended")
+    }
+
+    #[test]
+    fn a_busy_link_ends_identify_and_a_wait_for_cycles_at_the_deadline() {
+        // Until 2026-12-09 both read a link that never fell quiet forever.
+        let controller = ProfinetTransport::new(
+            Arc::new(ethernet::Busy),
+            Mac([2, 0, 0, 0, 0, 1]),
+            Mac([2, 0, 0, 0, 0, 9]),
+        )
+        .timing_out_after(Duration::from_millis(20));
+        let identifying = controller.clone();
+        let found = ends(move || identifying.identify()).expect("identify");
+        assert!(found.is_empty(), "{found:?}");
+        let arrived = ends(move || controller.cycle_in()).expect("cycles");
+        assert!(arrived.is_none(), "nothing for this controller");
     }
 
     #[test]
