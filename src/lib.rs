@@ -1,4 +1,10 @@
 #![forbid(unsafe_code)]
+// A wire parser: what the wire says is counted and indexed checked
+// (learn-rust-design.md rule 13).
+#![cfg_attr(
+    not(test),
+    warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)
+)]
 
 //! Streams that ride PROFINET's cyclic IO data. One Stream is a run of
 //! real-time class 1 frames: a chunk in each cycle's IO data, the cycle
@@ -45,7 +51,7 @@ use std::sync::Arc;
 #[cfg(feature = "default")]
 use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 #[cfg(feature = "default")]
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[cfg(feature = "default")]
 pub use cyclic::Cyclic;
@@ -82,7 +88,7 @@ pub const AT_MOST_ONCE: &str = "PROFINET cyclic IO data is acknowledged by nobod
 
 /// The controller's side of one link, exchanging cycles with one device.
 #[cfg(feature = "default")]
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct ProfinetTransport {
     link: Arc<dyn Link>,
     controller: Mac,
@@ -128,7 +134,7 @@ impl ProfinetTransport {
     }
 
     /// Who is on the wire: every device that answers an identify, with
-    /// its name of station, until the link is quiet.
+    /// its name of station, until the link is quiet or the wait is over.
     ///
     /// # Errors
     /// Where the link could not be written or read.
@@ -138,17 +144,23 @@ impl ProfinetTransport {
             MULTICAST,
             self.controller,
             ETHERTYPE,
-            &request.encode(),
+            &request.encode()?,
         )?)?;
         let mut found = Vec::new();
-        while let Some(frame) = self.link.receive(self.timeout)? {
+        // A quiet link and the deadline both end the gathering; a busy one
+        // no longer holds it open.
+        self.link.awaiting(self.timeout, |frame| {
+            let Some(frame) = frame else {
+                return Ok(Some(()));
+            };
             if let Ok(Some(answer)) = Dcp::decode(&frame.payload)
                 && answer.response
                 && answer.xid == request.xid
             {
                 found.push((frame.source, answer.name().unwrap_or_default()));
             }
-        }
+            Ok(None)
+        })?;
         Ok(found)
     }
 
@@ -162,23 +174,17 @@ impl ProfinetTransport {
             device,
             self.controller,
             ETHERTYPE,
-            &request.encode(),
+            &request.encode()?,
         )?)?;
-        let deadline = Instant::now() + self.timeout;
-        loop {
-            if let Some(frame) = self.link.receive(self.timeout)? {
-                if let Ok(Some(answer)) = Dcp::decode(&frame.payload)
-                    && answer.response
-                    && answer.xid == request.xid
-                {
-                    return Ok(());
-                }
-                continue;
-            }
-            if Instant::now() >= deadline {
-                return Err(protocol_error("the device did not answer the set"));
-            }
-            std::thread::yield_now();
+        let answered = self.link.awaiting(self.timeout, |frame| {
+            // A frame that is not a DCP answer to this request is not ours.
+            Ok(frame
+                .and_then(|frame| Dcp::decode(&frame.payload).ok().flatten())
+                .filter(|answer| answer.response && answer.xid == request.xid))
+        })?;
+        match answered {
+            Some(_) => Ok(()),
+            None => Err(protocol_error("the device did not answer the set")),
         }
     }
 
@@ -187,16 +193,21 @@ impl ProfinetTransport {
     /// # Errors
     /// Where the link refused a frame.
     fn cycle_out(&self, device: Mac, bytes: &[u8]) -> Result<()> {
-        let run = cyclic::cycles(self.frame_id, bytes, self.cycle.load(Ordering::Relaxed));
-        let count = u16::try_from(run.len()).unwrap_or(u16::MAX);
-        self.cycle
-            .fetch_add(CYCLE_STEP.wrapping_mul(count), Ordering::Relaxed);
+        let first = self.cycle.load(Ordering::Relaxed);
+        let run = cyclic::cycles(self.frame_id, bytes, first)?;
+        // The next run counts on one step past this one's last cycle,
+        // however long it was, modulo the counter's sixteen bits.
+        let last = run.last().map_or(first, |cycle| cycle.cycle_counter);
+        self.cycle.fetch_add(
+            last.wrapping_sub(first).wrapping_add(CYCLE_STEP),
+            Ordering::Relaxed,
+        );
         for cycle in run {
             self.link.transmit(&Frame::new(
                 device,
                 self.controller,
                 ETHERTYPE,
-                &cycle.encode(),
+                &cycle.encode()?,
             )?)?;
         }
         Ok(())
@@ -211,27 +222,27 @@ impl ProfinetTransport {
     /// not be read.
     fn cycle_in(&self) -> Result<Option<Arrived>> {
         let mut run = Vec::new();
-        let deadline = Instant::now() + self.timeout;
-        let from = loop {
-            match self.link.receive(self.timeout)? {
-                Some(frame)
-                    if frame.ethertype == ETHERTYPE
-                        && frame.destination == self.controller
-                        && let Ok(cycle) = Cyclic::decode(&frame.payload) =>
-                {
-                    let last = cycle.chunk()?.1;
-                    run.push(cycle);
-                    if last {
-                        break frame.source;
-                    }
-                }
-                Some(_) => {}
-                None if run.is_empty() => return Ok(None),
-                None if Instant::now() >= deadline => {
-                    return Err(protocol_error("the cycles stopped before the last"));
-                }
-                None => std::thread::yield_now(),
+        // `Some(from)` is the run's last cycle and the device it came from,
+        // `Some(None)` a quiet link before any cycle came.
+        let heard = self.link.awaiting(self.timeout, |frame| match frame {
+            Some(frame)
+                if frame.ethertype == ETHERTYPE
+                    && frame.destination == self.controller
+                    && let Ok(cycle) = Cyclic::decode(&frame.payload) =>
+            {
+                let last = cycle.chunk()?.1;
+                run.push(cycle);
+                Ok(last.then_some(Some(frame.source)))
             }
+            None if run.is_empty() => Ok(Some(None)),
+            Some(_) | None => Ok(None),
+        })?;
+        let from = match heard {
+            Some(Some(from)) => from,
+            // Nothing for this controller, on a quiet link or a busy one.
+            Some(None) => return Ok(None),
+            None if run.is_empty() => return Ok(None),
+            None => return Err(protocol_error("the cycles stopped before the last")),
         };
         let origin = self.origin(from);
         Ok(Some(
@@ -240,7 +251,7 @@ impl ProfinetTransport {
                 cyclic::assemble(run)?,
                 Acknowledgement::at_most_once(AT_MOST_ONCE),
             )
-            .from_peer_mac(&from),
+            .observing_peer_mac(&from),
         ))
     }
 }
@@ -277,10 +288,8 @@ impl Transport for ProfinetTransport {
     /// overriding the transport's.
     fn send_from(&self, target: &str, outgoing: transport::Outgoing<'_>) -> Result<()> {
         let bytes: &[u8] = &outgoing.gather()?;
-        let device = match Target::under(Self::SCHEMES, target)
-            .map(|named| (named.authority(), named.path()))
-        {
-            Some((_, mac)) if !mac.is_empty() => mac.parse()?,
+        let device = match Target::under(Self::SCHEMES, target).map(|named| named.path()) {
+            Some(mac) if !mac.is_empty() => mac.parse()?,
             _ => self.device,
         };
         self.cycle_out(device, bytes)
@@ -295,7 +304,7 @@ impl ProfinetTransport {
     pub fn loopback() -> Self {
         let device = Mac([0x02, 0, 0, 0, 0, 2]);
         Self::new(
-            Arc::new(Device::new(device, "loopback")),
+            Arc::new(Device::new(device, "loopback".to_owned())),
             Mac([0x02, 0, 0, 0, 0, 1]),
             device,
         )
@@ -372,7 +381,7 @@ mod tests {
 
     #[test]
     fn dcp_finds_the_device_and_names_it() {
-        let device = Arc::new(Device::new(Mac([2, 0, 0, 0, 0, 9]), "unnamed"));
+        let device = Arc::new(Device::new(Mac([2, 0, 0, 0, 0, 9]), "unnamed".to_owned()));
         let controller = ProfinetTransport::new(
             Arc::clone(&device) as Arc<dyn Link>,
             Mac([2, 0, 0, 0, 0, 1]),
@@ -387,7 +396,10 @@ mod tests {
             .set_name(Mac([2, 0, 0, 0, 0, 9]), "valve-7")
             .expect("set");
         assert_eq!(device.name(), "valve-7");
-        assert_eq!(controller.identify().expect("again")[0].1, "valve-7");
+        assert_eq!(
+            controller.identify().expect("again").first(),
+            Some(&(Mac([2, 0, 0, 0, 0, 9]), "valve-7".to_string()))
+        );
         let error = controller
             .set_name(Mac([2, 0, 0, 0, 0, 8]), "nobody")
             .expect_err("another device");
@@ -395,9 +407,37 @@ mod tests {
         assert!(controller.receive().expect("quiet").is_empty());
     }
 
+    /// `work` on a thread, the test failing rather than hanging when it
+    /// has not ended within five seconds.
+    fn ends<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+        let (done, ended) = std::sync::mpsc::channel();
+        // A test that stopped waiting dropped the receiver: nobody is left
+        // to tell.
+        std::thread::spawn(move || drop(done.send(work())));
+        ended
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the wait ended")
+    }
+
+    #[test]
+    fn a_busy_link_ends_identify_and_a_wait_for_cycles_at_the_deadline() {
+        // Until 2026-12-09 both read a link that never fell quiet forever.
+        let controller = ProfinetTransport::new(
+            Arc::new(ethernet::Busy),
+            Mac([2, 0, 0, 0, 0, 1]),
+            Mac([2, 0, 0, 0, 0, 9]),
+        )
+        .timing_out_after(Duration::from_millis(20));
+        let identifying = controller.clone();
+        let found = ends(move || identifying.identify()).expect("identify");
+        assert!(found.is_empty(), "{found:?}");
+        let arrived = ends(move || controller.cycle_in()).expect("cycles");
+        assert!(arrived.is_none(), "nothing for this controller");
+    }
+
     #[test]
     fn a_target_names_the_device_and_a_broken_run_is_refused() {
-        let device = Arc::new(Device::new(Mac([2, 0, 0, 0, 0, 2]), "d"));
+        let device = Arc::new(Device::new(Mac([2, 0, 0, 0, 0, 2]), "d".to_owned()));
         let controller = ProfinetTransport::new(
             Arc::clone(&device) as Arc<dyn Link>,
             Mac([2, 0, 0, 0, 0, 1]),
@@ -422,15 +462,15 @@ mod tests {
         assert!(controller.cycle_in().expect("quiet").is_none());
         assert!(controller.send("profinet://loopback/nope", &[]).is_err());
         // Two cycles of a run, the last never sent: the read-back times out.
-        let run = cyclic::cycles(0x8010, &[9; 100], 0);
-        for cycle in &run[..2] {
+        let run = cyclic::cycles(0x8010, &[9; 100], 0).expect("cycles");
+        for cycle in run.iter().take(2) {
             device
                 .transmit(
                     &Frame::new(
                         Mac([2, 0, 0, 0, 0, 2]),
                         Mac([2, 0, 0, 0, 0, 1]),
                         ETHERTYPE,
-                        &cycle.encode(),
+                        &cycle.encode().expect("encode"),
                     )
                     .expect("f"),
                 )

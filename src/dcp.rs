@@ -9,7 +9,10 @@
 //! a response, a transaction identifier the response echoes, and blocks of
 //! option, suboption, length and data, each padded to an even length.
 
+use codec::cursor::Cursor;
+use codec::writer::ByteWriter;
 use ethernet::Mac;
+use transport::TransportError;
 use transport::error::{Result, protocol_error};
 
 /// The `EtherType` every PROFINET frame carries, DCP and cyclic alike.
@@ -38,6 +41,22 @@ pub enum Service {
     Identify = 5,
 }
 
+/// The service a code names.
+impl TryFrom<u8> for Service {
+    type Error = TransportError;
+
+    /// # Errors
+    /// A code that is not one of the three.
+    fn try_from(code: u8) -> Result<Self> {
+        match code {
+            3 => Ok(Self::Get),
+            4 => Ok(Self::Set),
+            5 => Ok(Self::Identify),
+            other => Err(protocol_error(format!("DCP service {other} is not one"))),
+        }
+    }
+}
+
 /// One block: an option, a suboption, and its data — the block info of a
 /// response or the qualifier of a set included, where the block has one.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,6 +64,17 @@ pub struct Block {
     pub option: u8,
     pub suboption: u8,
     pub data: Vec<u8>,
+}
+
+impl Block {
+    /// The bytes the block takes in a frame: its option, suboption and
+    /// length, its data, and the pad to an even length.
+    fn on_wire(&self) -> Option<usize> {
+        self.data
+            .len()
+            .checked_add(4)?
+            .checked_add(usize::from(!self.data.len().is_multiple_of(2)))
+    }
 }
 
 /// One DCP frame.
@@ -111,32 +141,37 @@ impl Dcp {
     }
 
     /// The frame's payload: `FrameID`, header, blocks.
-    #[must_use]
-    pub fn encode(&self) -> Vec<u8> {
-        let mut blocks = Vec::new();
-        for block in &self.blocks {
-            blocks.push(block.option);
-            blocks.push(block.suboption);
-            blocks.extend_from_slice(&u16::try_from(block.data.len()).unwrap_or(0).to_be_bytes());
-            blocks.extend_from_slice(&block.data);
-            if !block.data.len().is_multiple_of(2) {
-                blocks.push(0);
-            }
-        }
+    ///
+    /// # Errors
+    /// A block, or the blocks together, longer than a DCP length says.
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let length = self
+            .blocks
+            .iter()
+            .try_fold(0usize, |length, block| length.checked_add(block.on_wire()?))
+            .ok_or_else(|| protocol_error("DCP blocks longer than a length can count"))?;
         let frame_id = match (self.service, self.response) {
             (Service::Identify, false) => IDENTIFY_REQUEST,
             (Service::Identify, true) => IDENTIFY_RESPONSE,
             _ => GET_SET,
         };
-        let mut out = Vec::with_capacity(12 + blocks.len());
-        out.extend_from_slice(&frame_id.to_be_bytes());
-        out.push(self.service as u8);
-        out.push(u8::from(self.response));
-        out.extend_from_slice(&self.xid.to_be_bytes());
-        out.extend_from_slice(&0u16.to_be_bytes());
-        out.extend_from_slice(&u16::try_from(blocks.len()).unwrap_or(0).to_be_bytes());
-        out.extend_from_slice(&blocks);
-        out
+        let mut out = Vec::with_capacity(length.saturating_add(12));
+        out.u16_be(frame_id)
+            .byte(self.service as u8)
+            .byte(u8::from(self.response))
+            .u32_be(self.xid)
+            .u16_be(0)
+            .u16_be(sixteen_bits(length)?);
+        for block in &self.blocks {
+            out.byte(block.option)
+                .byte(block.suboption)
+                .u16_be(sixteen_bits(block.data.len())?)
+                .bytes(&block.data);
+            if !block.data.len().is_multiple_of(2) {
+                out.byte(0);
+            }
+        }
+        Ok(out)
     }
 
     /// The DCP frame `payload` carries, or `None` where the `FrameID` is not
@@ -146,44 +181,43 @@ impl Dcp {
     /// A DCP frame shorter than its header, a service that is not one of
     /// the three, or a block length past the end.
     pub fn decode(payload: &[u8]) -> Result<Option<Self>> {
-        let frame_id = payload
-            .get(..2)
-            .map(|id| u16::from_be_bytes([id[0], id[1]]))
-            .ok_or_else(|| protocol_error("shorter than a FrameID"))?;
+        let mut cursor = Cursor::new(payload);
+        let frame_id = cursor
+            .u16_be()
+            .map_err(|short| protocol_error(format!("shorter than a FrameID: {short}")))?;
         if !matches!(frame_id, IDENTIFY_REQUEST | IDENTIFY_RESPONSE | GET_SET) {
             return Ok(None);
         }
-        let head = payload
-            .get(2..12)
-            .ok_or_else(|| protocol_error("a DCP frame shorter than its header"))?;
-        let service = match head[0] {
-            3 => Service::Get,
-            4 => Service::Set,
-            5 => Service::Identify,
-            other => return Err(protocol_error(format!("DCP service {other} is not one"))),
-        };
-        let response = head[1] == 1;
-        let xid = u32::from_be_bytes([head[2], head[3], head[4], head[5]]);
-        let length = usize::from(u16::from_be_bytes([head[8], head[9]]));
-        let body = payload
-            .get(12..12 + length)
-            .ok_or_else(|| protocol_error("a DCP data length past the end"))?;
+        let mut head = Cursor::new(cursor.take(10).map_err(|short| {
+            protocol_error(format!("a DCP frame shorter than its header: {short}"))
+        })?);
+        let service = Service::try_from(head.byte()?)?;
+        let response = head.byte()? == 1;
+        let xid = head.u32_be()?;
+        // The response delay a multicast request carries, reserved otherwise.
+        head.skip(2)?;
+        let length = usize::from(head.u16_be()?);
+        let mut body =
+            Cursor::new(cursor.take(length).map_err(|short| {
+                protocol_error(format!("a DCP data length past the end: {short}"))
+            })?);
         let mut blocks = Vec::new();
-        let mut at = 0;
-        while at < body.len() {
-            let fixed = body
-                .get(at..at + 4)
-                .ok_or_else(|| protocol_error("a DCP block shorter than its header"))?;
-            let len = usize::from(u16::from_be_bytes([fixed[2], fixed[3]]));
-            let data = body
-                .get(at + 4..at + 4 + len)
-                .ok_or_else(|| protocol_error("a DCP block length past the end"))?;
+        while !body.is_empty() {
+            let mut fixed = Cursor::new(body.take(4).map_err(|short| {
+                protocol_error(format!("a DCP block shorter than its header: {short}"))
+            })?);
+            let option = fixed.byte()?;
+            let suboption = fixed.byte()?;
+            let len = usize::from(fixed.u16_be()?);
+            let data = body.take(len).map_err(|short| {
+                protocol_error(format!("a DCP block length past the end: {short}"))
+            })?;
             blocks.push(Block {
-                option: fixed[0],
-                suboption: fixed[1],
+                option,
+                suboption,
                 data: data.to_vec(),
             });
-            at += 4 + len + usize::from(!len.is_multiple_of(2));
+            body.advance(usize::from(!len.is_multiple_of(2)));
         }
         Ok(Some(Self {
             service,
@@ -194,6 +228,15 @@ impl Dcp {
     }
 }
 
+/// `length` as the sixteen bits a DCP length has.
+fn sixteen_bits(length: usize) -> Result<u16> {
+    u16::try_from(length).map_err(|wide| {
+        protocol_error(format!(
+            "{length} bytes is more than a DCP length says: {wide}"
+        ))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -201,7 +244,7 @@ mod tests {
     #[test]
     fn an_identify_request_and_its_response_round_trip() {
         let request = Dcp::identify_all(0x0102_0304);
-        let payload = request.encode();
+        let payload = request.encode().expect("encode");
         assert_eq!(&payload[..2], &[0xfe, 0xfe]);
         assert_eq!(&payload[2..12], &[5, 0, 1, 2, 3, 4, 0, 0, 0, 4]);
         assert_eq!(&payload[12..], &[0xff, 0xff, 0, 0]);
@@ -216,7 +259,7 @@ mod tests {
             suboption: SUBOPTION_NAME,
             data,
         }]);
-        let payload = response.encode();
+        let payload = response.encode().expect("encode");
         assert_eq!(&payload[..2], &[0xfe, 0xff]);
         assert_eq!(payload.len(), 12 + 4 + 8, "padded to even");
         let back = Dcp::decode(&payload).expect("decode").expect("dcp");
@@ -228,7 +271,7 @@ mod tests {
     #[test]
     fn a_set_names_the_station_and_a_cyclic_frame_is_not_dcp() {
         let set = Dcp::set_name(7, "drive-1");
-        let payload = set.encode();
+        let payload = set.encode().expect("encode");
         assert_eq!(&payload[..2], &[0xfe, 0xfd]);
         assert_eq!(&payload[12..16], &[2, 2, 0, 9]);
         assert_eq!(&payload[16..18], &[0, 1], "permanent");
@@ -241,6 +284,11 @@ mod tests {
             Some("drive-1")
         );
         assert_eq!(Dcp::decode(&[0x80, 0x00, 1, 2]).expect("cyclic"), None);
+        let long = Dcp::set_name(7, &"n".repeat(usize::from(u16::MAX)));
+        assert!(
+            long.encode().is_err(),
+            "a block longer than its length says"
+        );
     }
 
     #[test]
