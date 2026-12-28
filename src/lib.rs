@@ -62,7 +62,7 @@ pub use device::Device;
 #[cfg(feature = "default")]
 use ethernet::{Frame, Link, Mac};
 #[cfg(feature = "default")]
-use net::Target;
+use net::{MAX_BODY, Target};
 #[cfg(feature = "default")]
 use transport::ArrivalIdentity;
 #[cfg(feature = "default")]
@@ -75,7 +75,7 @@ use transport::loopback::{FarEnd, LOOPBACK_TIMEOUT, Loopback};
 use transport::{Acknowledgement, Arrived, Configured, Directions, Transport};
 
 #[cfg(feature = "default")]
-use crate::cyclic::CYCLE_STEP;
+use crate::cyclic::{Assembly, CYCLE_STEP};
 #[cfg(feature = "default")]
 use crate::dcp::{ETHERTYPE, MULTICAST};
 #[cfg(feature = "default")]
@@ -218,10 +218,17 @@ impl ProfinetTransport {
     /// ([`AT_MOST_ONCE`]).
     ///
     /// # Errors
-    /// A run of cycles that misses one or never ends, or a link that could
-    /// not be read.
+    /// A run of cycles that misses one, never ends or carries more than
+    /// [`MAX_BODY`], or a link that could not be read.
     fn cycle_in(&self) -> Result<Option<Arrived>> {
-        let mut run = Vec::new();
+        self.cycles_within(MAX_BODY)
+    }
+
+    /// [`Self::cycle_in`], under `most` bytes. A run refused is read on to
+    /// its last cycle, none of it held, so the next run is read from its
+    /// first.
+    fn cycles_within(&self, most: usize) -> Result<Option<Arrived>> {
+        let mut run: Option<Result<Assembly>> = None;
         // `Some(from)` is the run's last cycle and the device it came from,
         // `Some(None)` a quiet link before any cycle came.
         let heard = self.link.awaiting(self.timeout, |frame| match frame {
@@ -231,24 +238,26 @@ impl ProfinetTransport {
                     && let Ok(cycle) = Cyclic::decode(&frame.payload) =>
             {
                 let last = cycle.chunk()?.1;
-                run.push(cycle);
+                let so_far = run.take().unwrap_or_else(|| Ok(Assembly::default()));
+                run = Some(so_far.and_then(|gathered| gathered.with(&cycle, most)));
                 Ok(last.then_some(Some(frame.source)))
             }
-            None if run.is_empty() => Ok(Some(None)),
+            None if run.is_none() => Ok(Some(None)),
             Some(_) | None => Ok(None),
         })?;
         let from = match heard {
             Some(Some(from)) => from,
             // Nothing for this controller, on a quiet link or a busy one.
             Some(None) => return Ok(None),
-            None if run.is_empty() => return Ok(None),
+            None if run.is_none() => return Ok(None),
             None => return Err(protocol_error("the cycles stopped before the last")),
         };
+        let assembled = run.ok_or_else(|| protocol_error("no cycle came"))??;
         let origin = self.origin(from);
         Ok(Some(
             Arrived::whole(
                 origin,
-                cyclic::assemble(run)?,
+                assembled.whole(),
                 Acknowledgement::at_most_once(AT_MOST_ONCE),
             )
             .observing_peer_mac(&from),
@@ -366,6 +375,18 @@ mod tests {
         assert!(loopback.refuses(&long).is_none());
         assert_eq!(loopback.name(), "profinet");
         assert!(loopback.claims().is_none());
+    }
+
+    #[test]
+    fn a_run_over_the_ceiling_is_refused_and_the_next_is_read_whole() {
+        let loopback = ProfinetTransport::loopback();
+        loopback.send("", &[7; 200]).expect("a long run");
+        loopback.send("", b"after").expect("a short one");
+        let refused = loopback.cycles_within(100).expect_err("over the ceiling");
+        assert!(refused.message.contains("over the 100"), "{refused}");
+        assert!(!refused.retryable, "{refused}");
+        let next = loopback.cycle_in().expect("read").expect("one");
+        assert_eq!(next.taken().expect("taken").bytes, b"after");
     }
 
     #[test]

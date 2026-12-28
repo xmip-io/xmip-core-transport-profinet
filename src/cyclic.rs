@@ -158,17 +158,25 @@ pub fn cycles(frame_id: u16, payload: &[u8], first_counter: u16) -> Result<Vec<C
     }
 }
 
-/// The Stream a run of cycles carries, checked for continuity: each cycle
-/// counter one step past the last, and the run ending on a last flag.
-///
-/// # Errors
-/// A cycle missed, a data status that is not good, or a run with no end.
-pub fn assemble(cycles: impl IntoIterator<Item = Cyclic>) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    let mut expected = None;
-    for cycle in cycles {
-        if let Some(counter) = expected
-            && cycle.cycle_counter != counter
+/// The Stream a run of cycles carries, put together as each comes and
+/// checked for continuity: each cycle counter one step past the last.
+#[derive(Debug, Default)]
+pub struct Assembly {
+    bytes: Vec<u8>,
+    /// The counter the next cycle carries, once one has come.
+    expected: Option<u16>,
+}
+
+impl Assembly {
+    /// This run with `cycle` after it, `most` bytes at most.
+    ///
+    /// # Errors
+    /// A cycle missed, a data status that is not good, a chunk longer than
+    /// its IO data, or a Stream over `most`.
+    pub fn with(mut self, cycle: &Cyclic, most: usize) -> Result<Self> {
+        if self
+            .expected
+            .is_some_and(|counter| cycle.cycle_counter != counter)
         {
             return Err(protocol_error("a cycle was missed"));
         }
@@ -178,19 +186,37 @@ pub fn assemble(cycles: impl IntoIterator<Item = Cyclic>) -> Result<Vec<u8>> {
                 cycle.data_status
             )));
         }
-        let (chunk, last) = cycle.chunk()?;
-        bytes.extend_from_slice(chunk);
-        if last {
-            return Ok(bytes);
-        }
-        expected = Some(cycle.cycle_counter.wrapping_add(CYCLE_STEP));
+        let (chunk, _) = cycle.chunk()?;
+        let gathered = self.bytes.len().saturating_add(chunk.len());
+        ceiling::within(gathered, most, "Xmip reads in one run of cycles")?;
+        self.bytes.extend_from_slice(chunk);
+        self.expected = Some(cycle.cycle_counter.wrapping_add(CYCLE_STEP));
+        Ok(self)
     }
-    Err(protocol_error("the cycles ended before the last flag"))
+
+    /// The Stream, once the cycle flagged last is in it.
+    #[must_use]
+    pub fn whole(self) -> Vec<u8> {
+        self.bytes
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use net::MAX_BODY;
+
+    /// What `run` carries, up to its cycle flagged last.
+    fn assemble(run: Vec<Cyclic>) -> Result<Vec<u8>> {
+        let mut assembly = Assembly::default();
+        for cycle in run {
+            assembly = assembly.with(&cycle, MAX_BODY)?;
+            if cycle.chunk()?.1 {
+                return Ok(assembly.whole());
+            }
+        }
+        Err(protocol_error("the cycles ended before the last flag"))
+    }
 
     #[test]
     fn a_stream_rides_as_many_cycles_as_it_takes_and_assembles_back() {
