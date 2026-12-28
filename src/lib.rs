@@ -293,6 +293,10 @@ impl Transport for ProfinetTransport {
         transport::Sending::Gathered("one record write carries the whole body")
     }
 
+    fn taking(&self) -> transport::Taking {
+        transport::Taking::Whole("a body is put together from its cycles before it is handed over")
+    }
+
     /// `target` may name a device, `profinet://eth0/02:00:00:00:00:02`,
     /// overriding the transport's.
     fn send_from(&self, target: &str, outgoing: transport::Outgoing<'_>) -> Result<()> {
